@@ -1,0 +1,23 @@
+# Client (Parts B + C) and mock-server dependencies. Install with: pip install -r requirements.txt
+# The Whisper server has its own environment: environment.yml (Part A).
+# Tested with Python 3.13 on Windows 11.
+
+# ---- shared ----
+numpy==2.5.5
+soundfile==0.14.0
+PyYAML==6.0.4
+requests==2.34.2
+python-dotenv==1.2.4
+
+# ---- recording / streaming (Part B) ----
+sounddevice==0.5.6
+av==19.0.2                 # audio file decoding (bundled FFmpeg) for file mode
+
+# ---- LLM / outputs (Part C) ----
+openai==3.60.0
+gradio==6.32.0
+
+# ---- mock server (tools/mock_server.py) ----
+fastapi==0.165.0
+uvicorn==0.55.0
+python-multipart==0.0.34

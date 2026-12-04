@@ -1,0 +1,25 @@
+# Lecture Assistant - shared configuration (team contract).
+# Every tunable setting lives here. Any key can be overridden by an environment variable
+# of the same name, in the client and the server (e.g. SERVER_URL=http://127.0.0.1:8001
+# to use the mock server, WHISPER_MODEL=small for a CPU-only server).
+# Author: Team (Kwon Junhyuk, Shim Gyuho, Jo Yumin)
+
+# ---- Transcription server (Part A) ----
+SERVER_URL: "http://127.0.0.1:8000"   # local server, or local end of: ssh -L 8000:localhost:8000 user@gpu-server
+WHISPER_BACKEND: "faster-whisper"     # "faster-whisper" or "openai-whisper"
+WHISPER_MODEL: "large-v3-turbo"       # tiny / base / small / medium / large-v3 / large-v3-turbo
+LANGUAGE: "ko"
+
+# ---- Streaming client (Part B) ----
+CHUNK_SEC: 10              # target length of each live chunk sent to the server
+MAX_CHUNK_EXTRA_SEC: 3     # look this far past CHUNK_SEC for a silent cut point
+SILENCE_RMS: 0.005         # chunks quieter than this (RMS) are skipped as silence
+FINAL_BEAM_SIZE: 5         # beam size for post-lecture re-transcription (live uses 1)
+
+# ---- LLM (Part C, OpenAI Python SDK) ----
+OPENAI_MODEL: "gpt-4.1-mini"
+SUMMARY_INTERVAL_SEC: 300  # running summary update period
+
+# ---- Paths ----
+GLOSSARY_PATH: "glossary/terms.txt"
+OUTPUT_DIR: "outputs"
