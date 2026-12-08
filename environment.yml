@@ -9,7 +9,7 @@
 #   conda env create -f environment.yml
 #   conda activate lecture-whisper
 #
-# v1: baseline only (openai-whisper from source + PyTorch with CUDA 12.4).
+# v2: + FastAPI server and faster-whisper (CUDA 12 libraries from pip).
 name: lecture-whisper
 channels:
   - conda-forge
@@ -23,4 +23,15 @@ dependencies:
       - numpy==2.5.5
       - numba==0.68.1
       - tiktoken==0.14.0
-      - -e ./third_party/whisper     # openai-whisper installed from source
+      - -e ./third_party/whisper     # openai-whisper installed from source (baseline script)
+      - pyyaml==6.0.4
+      - soundfile==0.14.0
+      - fastapi==0.165.0
+      - uvicorn==0.55.0
+      - python-multipart==0.0.34
+      - faster-whisper==1.2.1
+      - ctranslate2==4.9.1
+      # Windows only: CUDA DLLs for faster-whisper. On Linux, torch installs its own
+      # cuBLAS/cuDNN, and these pins would conflict with them.
+      - nvidia-cublas-cu12==12.9.2.10; sys_platform == "win32"
+      - nvidia-cudnn-cu12==9.28.1.4; sys_platform == "win32"
