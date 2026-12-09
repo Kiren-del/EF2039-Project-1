@@ -2,20 +2,19 @@
 Lecture Assistant - command-line entry point.
 
 Purpose : run one lecture session from the terminal.
-Inputs  : --mic (record from the microphone, Enter to stop) or --file <audio> (stream a file),
+Inputs  : --mic (record from the microphone, Enter to stop), --file <audio> (stream a file)
+          or --ui (Gradio web page),
           --speed (file mode: 1 = real time, 0 = max), --device, --list-devices, --no-post;
           config.yaml and .env.
 Outputs : live captions on the console; outputs/<session>/ with recording.wav,
           transcript_live.jsonl, summary.json, lecture_note.md (from the summarizer);
           the elapsed time from stop to final questions.
-Author  : Jo Yumin (Part B - recording & streaming client)
+Author  : Jo Yumin (Part B - recording & streaming client); --ui hook added at integration
 
 Pipeline:  audio source -> AudioSink (full WAV + queue) -> StreamTranscriber (Whisper server)
            -> live captions -> LiveSummarizer (LLM, periodic) -> final questions on stop
            -> PostLectureProcessor (re-transcribe + correct + Markdown note, background)
 
-Part C's summarizer is not in this folder: summarizer_stub.py stands in for it with the same
-interface (shared/interfaces.md section 5). The final integration changes only the import line.
 """
 
 import argparse
@@ -26,8 +25,7 @@ import time
 from common import format_timestamp, load_config, load_glossary, new_session_dir, openai_available
 from recorder import AudioSink, MicRecorder, list_input_devices
 from stream_client import FileFeeder, StreamTranscriber, TranscriptionClient, print_caption
-# Part C stand-in; replaced by `from summarizer import ...` in the final integration
-from summarizer_stub import LiveSummarizer, PostLectureProcessor, format_questions
+from summarizer import LiveSummarizer, PostLectureProcessor, format_questions
 
 
 class LectureSession:
@@ -165,6 +163,7 @@ def main() -> None:
     source_group = parser.add_mutually_exclusive_group()
     source_group.add_argument("--mic", action="store_true", help="record from microphone")
     source_group.add_argument("--file", help="audio file to stream through the pipeline")
+    source_group.add_argument("--ui", action="store_true", help="launch the Gradio web UI")
     source_group.add_argument("--list-devices", action="store_true", help="list input devices")
     parser.add_argument("--speed", type=float, default=1.0,
                         help="file mode speed: 1 = real time, 4 = 4x, 0 = as fast as possible")
@@ -175,6 +174,9 @@ def main() -> None:
 
     if args.list_devices:
         print(list_input_devices())
+    elif args.ui:
+        from ui import launch_ui   # Part C's web page on top of the same LectureSession
+        launch_ui()
     elif args.mic or args.file:
         run_cli(args)
     else:
