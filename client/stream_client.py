@@ -1,28 +1,25 @@
 """
-Streaming transcription client - v3: microphone, full recording, retries.
+Streaming transcription client.
 
-Purpose : live captions from the microphone (or a file) while the full lecture is always saved.
-          - StreamTranscriber : worker thread that drains the AudioSink queue, cuts fixed
-            CHUNK_SEC chunks, sends them to the Whisper server and keeps timestamped records.
-            If the server is unreachable, chunks wait in a pending list and are retried with
-            backoff; recording continues.
-          - FileFeeder : pushes an audio file into the same AudioSink, like a microphone would.
-Inputs  : --mic [--device N] or --file <audio> [--speed S]; --list-devices;
-          config keys SERVER_URL, LANGUAGE, CHUNK_SEC.
-Outputs : console captions "[mm:ss] text" and one timing line per chunk;
-          outputs/<session>/recording.wav and transcript_live.jsonl.
+Purpose : turn a continuous audio stream into live captions with timestamps.
+          - StreamTranscriber : worker thread that drains the audio queue, cuts ~CHUNK_SEC chunks
+            at pauses, skips silent chunks, sends each chunk (in-memory WAV) to the Whisper server,
+            and appends timestamped records to the transcript. If the server is down, chunks wait
+            in a pending list and are retried; recording is never blocked.
+          - FileFeeder : file mode - pushes an audio file into the same AudioSink at real-time speed
+            (or faster) so the whole pipeline can be tested without a microphone.
+          - split_on_silence : offline helper, also used for post-lecture re-transcription.
+Inputs  : audio blocks from AudioSink's queue; config keys SERVER_URL, LANGUAGE, CHUNK_SEC,
+          MAX_CHUNK_EXTRA_SEC, SILENCE_RMS; glossary terms.
+Outputs : transcript records {"start", "end", "text"} (in memory and outputs/<session>/
+          transcript_live.jsonl), an on_caption(record) callback per record, and one console
+          timing line per chunk.
 Author  : Jo Yumin (Part B - recording & streaming client)
-
-Usage:
-  python client/stream_client.py --mic                (Enter or Ctrl+C to stop)
-  python client/stream_client.py --file samples/sample_lecture.wav --speed 4
 """
 
-import argparse
 import collections
 import json
 import queue
-import sys
 import threading
 import time
 from pathlib import Path
@@ -30,9 +27,104 @@ from pathlib import Path
 import numpy as np
 import requests
 
-from common import (SAMPLE_RATE, format_timestamp, load_audio_file, load_config, new_session_dir,
-                    to_wav_bytes)
-from recorder import END_OF_STREAM, AudioSink, MicRecorder, list_input_devices
+from common import SAMPLE_RATE, format_timestamp, load_audio_file, to_wav_bytes
+from recorder import END_OF_STREAM, AudioSink
+
+FRAME_SEC = 0.03          # analysis frame for silence detection (30 ms)
+PAUSE_RMS_RATIO = 1.5     # frames below SILENCE_RMS * ratio (or near the window's floor) = pause
+MIN_PAUSE_FRAMES = 4      # a pause must last >= 120 ms (ignores short dips inside words)
+
+
+# ---------------------------------------------------------------------------
+# Silence-aware chunk boundaries
+# ---------------------------------------------------------------------------
+def frame_rms(audio: np.ndarray) -> np.ndarray:
+    """RMS energy of consecutive 30 ms frames."""
+    frame_len = int(SAMPLE_RATE * FRAME_SEC)
+    frame_count = len(audio) // frame_len
+    if frame_count == 0:
+        return np.zeros(0)
+    frames = audio[: frame_count * frame_len].reshape(frame_count, frame_len)
+    return np.sqrt(np.mean(frames ** 2, axis=1))
+
+
+def find_pause_centers(energies: np.ndarray, silence_rms: float) -> list:
+    """Frame indices at the center of every low-energy run of >= MIN_PAUSE_FRAMES frames."""
+    # Threshold adapts to background noise: absolute floor OR slightly above the quietest 10%.
+    threshold = max(silence_rms * PAUSE_RMS_RATIO, float(np.percentile(energies, 10)) * 1.2)
+    is_quiet = energies < threshold
+    centers, run_start = [], None
+    for frame_index, quiet in enumerate(np.append(is_quiet, False)):
+        if quiet and run_start is None:
+            run_start = frame_index
+        elif not quiet and run_start is not None:
+            if frame_index - run_start >= MIN_PAUSE_FRAMES:
+                centers.append((run_start + frame_index) // 2)
+            run_start = None
+    return centers
+
+
+def find_cut_point(audio: np.ndarray, target_sec: float, max_extra_sec: float,
+                   silence_rms: float, force: bool = False):
+    """
+    Return the sample index where the buffer should be cut, or None to keep waiting.
+
+    - Buffer shorter than target_sec: wait.
+    - A pause near the target (>= target - 1 s): cut there.
+    - Buffer reached target + max_extra: cut at the latest pause after target/2, or at the
+      quietest frame if the speaker never paused.
+    Cutting at pauses avoids splitting words, so no overlap / de-duplication is needed.
+    """
+    buffer_sec = len(audio) / SAMPLE_RATE
+    if buffer_sec < target_sec:
+        return len(audio) if force else None
+
+    frame_len = int(SAMPLE_RATE * FRAME_SEC)
+    search_start_frame = int(max(target_sec / 2, 1.0) / FRAME_SEC)
+    energies = frame_rms(audio)
+    window = energies[search_start_frame:]
+    if len(window) < MIN_PAUSE_FRAMES:
+        return len(audio)
+
+    pause_frames = [search_start_frame + center for center in find_pause_centers(window, silence_rms)]
+    recent_pauses = [frame for frame in pause_frames if frame * FRAME_SEC >= target_sec - 1.0]
+    must_cut = force or buffer_sec >= target_sec + max_extra_sec
+
+    if recent_pauses:
+        cut_frame = recent_pauses[0]
+    elif must_cut and pause_frames:
+        cut_frame = pause_frames[-1]
+    elif must_cut:
+        cut_frame = search_start_frame + int(np.argmin(window))
+    else:
+        return None
+    return cut_frame * frame_len + frame_len // 2
+
+
+def split_on_silence(audio: np.ndarray, target_sec: float, max_extra_sec: float,
+                     silence_rms: float) -> list:
+    """Split a full recording into (start_sample, chunk) pieces cut at pauses."""
+    pieces, start = [], 0
+    max_piece_samples = int((target_sec + max_extra_sec) * SAMPLE_RATE)
+    while start < len(audio):
+        remaining = audio[start:]
+        if len(remaining) <= max_piece_samples:
+            cut = len(remaining)                     # last piece: take everything
+        else:
+            cut = find_cut_point(remaining[:max_piece_samples], target_sec, max_extra_sec,
+                                 silence_rms, force=True)
+        pieces.append((start, remaining[:cut]))
+        start += cut
+    return pieces
+
+
+def is_silent(audio: np.ndarray, silence_rms: float) -> bool:
+    """True if a chunk has (almost) no speech energy - Whisper hallucinates on these."""
+    energies = frame_rms(audio)
+    if len(energies) == 0:
+        return True
+    # require at least ~0.3 s of frames above the threshold
+    return int(np.sum(energies > silence_rms * 2)) < int(0.3 / FRAME_SEC)
 
 
 # ---------------------------------------------------------------------------
@@ -47,24 +139,32 @@ class TranscriptionClient:
     def health(self) -> dict:
         return requests.get(f"{self.server_url}/health", timeout=5).json()
 
-    def transcribe(self, audio: np.ndarray, prompt: str = "") -> dict:
+    def transcribe(self, audio: np.ndarray, prompt: str = "", beam_size: int = 1) -> dict:
         response = requests.post(
             f"{self.server_url}/transcribe",
             files={"audio": ("chunk.wav", to_wav_bytes(audio), "audio/wav")},
-            data={"prompt": prompt, "language": self.language},
+            data={"prompt": prompt, "beam_size": str(beam_size), "language": self.language},
             timeout=self.timeout_sec,
         )
         response.raise_for_status()
         return response.json()
 
 
+def build_prompt(previous_text: str, glossary: list, max_chars: int = 200) -> str:
+    """Whisper initial_prompt: glossary terms + tail of the previous chunk's text."""
+    glossary_part = ", ".join(glossary)
+    return f"{glossary_part}. {previous_text[-max_chars:]}".strip(". ")
+
+
 # ---------------------------------------------------------------------------
 # Live streaming transcriber
 # ---------------------------------------------------------------------------
 class StreamTranscriber:
-    def __init__(self, sink: AudioSink, config: dict, session_dir: Path, on_caption=None):
+    def __init__(self, sink: AudioSink, config: dict, glossary: list, session_dir: Path,
+                 on_caption=None):
         self.sink = sink
         self.config = config
+        self.glossary = glossary
         self.client = TranscriptionClient(config["SERVER_URL"], config["LANGUAGE"])
         self.on_caption = on_caption or (lambda record: None)
 
@@ -75,8 +175,10 @@ class StreamTranscriber:
         self._buffer = np.zeros(0, dtype=np.float32)
         self._buffer_start_sample = 0              # absolute position of _buffer[0]
         self._pending = collections.deque()        # (start_sample, chunk) waiting to be sent
+        self._previous_text = ""
         self._stream_ended = False
         self.server_ok = True
+        self.skipped_silent_chunks = 0
         self._thread = threading.Thread(target=self._run, name="transcriber", daemon=True)
 
     # ---- public API ----
@@ -108,12 +210,11 @@ class StreamTranscriber:
                         print("[client] server reachable again - catching up")
                     self.server_ok = True
                 except (requests.RequestException, ValueError) as error:
-                    # Server down: keep the chunk, keep buffering audio, retry with backoff
                     if self.server_ok:
                         print(f"[client] server unreachable ({type(error).__name__}); "
                               f"recording continues, chunks queued for retry")
                     self.server_ok = False
-                    self._drain_queue(wait_sec=retry_delay_sec)
+                    self._drain_queue(wait_sec=retry_delay_sec)   # keep buffering meanwhile
                     retry_delay_sec = min(retry_delay_sec * 2, 10.0)
             elif self._stream_ended and len(self._buffer) == 0:
                 return
@@ -135,32 +236,45 @@ class StreamTranscriber:
             self._buffer = np.concatenate([self._buffer, *blocks])
 
     def _cut_chunks(self) -> None:
-        """Cut fixed CHUNK_SEC chunks; when the stream ended, flush the partial last chunk."""
-        chunk_samples = int(self.config["CHUNK_SEC"] * SAMPLE_RATE)
-        while len(self._buffer) >= chunk_samples or (self._stream_ended and len(self._buffer) > 0):
-            cut = min(chunk_samples, len(self._buffer))
-            self._pending.append((self._buffer_start_sample, self._buffer[:cut]))
+        """Cut as many chunks as possible from the buffer; flush everything at end."""
+        while len(self._buffer) > 0:
+            max_chunk_samples = int((self.config["CHUNK_SEC"] + self.config["MAX_CHUNK_EXTRA_SEC"])
+                                    * SAMPLE_RATE)
+            cut = find_cut_point(self._buffer[:max_chunk_samples], self.config["CHUNK_SEC"],
+                                 self.config["MAX_CHUNK_EXTRA_SEC"], self.config["SILENCE_RMS"],
+                                 force=self._stream_ended)
+            if cut is None:
+                return
+            chunk = self._buffer[:cut]
+            if is_silent(chunk, self.config["SILENCE_RMS"]):
+                self.skipped_silent_chunks += 1
+            else:
+                self._pending.append((self._buffer_start_sample, chunk))
             self._buffer = self._buffer[cut:]
             self._buffer_start_sample += cut
 
     def _transcribe_chunk(self, start_sample: int, chunk: np.ndarray) -> None:
+        prompt = build_prompt(self._previous_text, self.glossary)
         request_start = time.perf_counter()
-        result = self.client.transcribe(chunk)
+        result = self.client.transcribe(chunk, prompt=prompt, beam_size=1)
         request_sec = time.perf_counter() - request_start
         chunk_offset_sec = start_sample / SAMPLE_RATE
+        # Minimal timing output: chunk position, audio length and round-trip time
         print(f"    (chunk @{format_timestamp(chunk_offset_sec)}: {len(chunk) / SAMPLE_RATE:.1f}s audio "
               f"-> {request_sec:.2f}s)", flush=True)
 
-        # Segment times are relative to the chunk -> shift by the chunk offset
         new_records = [{"start": round(chunk_offset_sec + seg["start"], 2),
                         "end": round(chunk_offset_sec + seg["end"], 2),
                         "text": seg["text"]}
                        for seg in result.get("segments", []) if seg["text"].strip()]
+        if not new_records:
+            return
         with self.transcript_lock:
             self.transcript.extend(new_records)
         with open(self.live_transcript_path, "a", encoding="utf-8") as live_file:
             for record in new_records:
                 live_file.write(json.dumps(record, ensure_ascii=False) + "\n")
+        self._previous_text = result.get("text", "")
         for record in new_records:
             self.on_caption(record)
 
@@ -185,6 +299,10 @@ class FileFeeder:
         self._thread = threading.Thread(target=self._run, name="file-feeder", daemon=True)
         self.finished = threading.Event()
 
+    @property
+    def duration_sec(self) -> float:
+        return len(self.audio) / SAMPLE_RATE
+
     def start(self) -> None:
         self._thread.start()
 
@@ -204,66 +322,3 @@ class FileFeeder:
                 time.sleep(max(0.0, deadline - time.monotonic()))
         self.sink.close()
         self.finished.set()
-
-
-# ---------------------------------------------------------------------------
-# Command-line entry point
-# ---------------------------------------------------------------------------
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Live transcription client (v3)")
-    source_group = parser.add_mutually_exclusive_group(required=True)
-    source_group.add_argument("--mic", action="store_true", help="record from microphone")
-    source_group.add_argument("--file", help="audio file to stream")
-    source_group.add_argument("--list-devices", action="store_true", help="list input devices")
-    parser.add_argument("--speed", type=float, default=1.0, help="file mode speed (0 = max)")
-    parser.add_argument("--device", type=int, default=None, help="input device index")
-    args = parser.parse_args()
-    if args.list_devices:
-        print(list_input_devices())
-        return
-
-    # ---- set up: config, server check, session folder, source -> sink -> transcriber ----
-    config = load_config()
-    try:
-        print(f"[client] server OK: {TranscriptionClient(config['SERVER_URL'], config['LANGUAGE']).health()}")
-    except Exception:
-        print(f"[client] WARNING: server {config['SERVER_URL']} unreachable - recording anyway")
-    session_dir = new_session_dir(config)
-    sink = AudioSink(session_dir / "recording.wav")
-    source = FileFeeder(sink, args.file, args.speed) if args.file else MicRecorder(sink, args.device)
-    transcriber = StreamTranscriber(sink, config, session_dir, on_caption=print_caption)
-    print(f"[client] session folder: {session_dir}\n[client] press Enter (or Ctrl+C) to stop.")
-
-    # ---- run until Enter / Ctrl+C / end of file ----
-    # readline() returns "" at end of input (no terminal); only a real line means "stop"
-    stop_requested = threading.Event()
-    def wait_for_enter() -> None:
-        if sys.stdin.readline():
-            stop_requested.set()
-    threading.Thread(target=wait_for_enter, daemon=True).start()
-    transcriber.start()
-    source.start()
-    start_time = time.monotonic()
-    mute_warning_shown = False
-    try:
-        while not stop_requested.is_set() and not (args.file and source.finished.is_set()):
-            time.sleep(0.2)
-            # Warn once if the microphone delivers only digital silence (muted / wrong device)
-            if (args.mic and not mute_warning_shown and time.monotonic() - start_time > 5
-                    and source.peak_level < 1e-3):
-                print("[client] WARNING: microphone input is silent - is it muted?")
-                mute_warning_shown = True
-    except KeyboardInterrupt:
-        pass
-
-    # ---- clean stop: close the WAV, flush the last partial chunk ----
-    stop_clicked = time.monotonic()
-    if not (args.file and source.finished.is_set()):
-        source.stop()
-    transcriber.wait_until_done()
-    print(f"\n[client] recorded {format_timestamp(sink.duration_sec)}, flushed in "
-          f"{time.monotonic() - stop_clicked:.1f}s. Files in {session_dir}")
-
-
-if __name__ == "__main__":
-    main()
