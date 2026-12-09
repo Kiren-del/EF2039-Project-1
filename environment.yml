@@ -9,7 +9,7 @@
 #   conda env create -f environment.yml
 #   conda activate lecture-whisper
 #
-# v2: + FastAPI server and faster-whisper (CUDA 12 libraries from pip).
+# v3: same packages as v2 (quality & robustness changes are code only).
 name: lecture-whisper
 channels:
   - conda-forge
