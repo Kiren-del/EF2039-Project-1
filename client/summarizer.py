@@ -1,24 +1,24 @@
 """
-LLM stage (OpenAI Python SDK) - v3: incremental (live) summarizer.
+LLM stage (OpenAI Python SDK): correction, summary, questions, final note.
 
-Purpose : keep a running summary while the lecture is still going, so the final questions are
-          ready within a few seconds of stopping.
+Purpose : everything that happens after text exists.
           - LiveSummarizer : every SUMMARY_INTERVAL_SEC, sends only the NEW transcript lines plus the
-            running notes to the LLM, which lists likely mis-transcriptions, updates the summary and
-            speaker insights, and keeps up to 8 question candidates. finalize() runs one small, fast
-            call (additions only) and picks the final 3-5 questions.
-          - write_markdown_note : exports the notes and the live transcript as Markdown.
-Inputs  : transcript records {"start", "end", "text"} (replayed from samples/sample_transcript.json
-          to simulate a stream); glossary; config keys OPENAI_MODEL, SUMMARY_INTERVAL_SEC;
-          OPENAI_API_KEY (.env).
-Outputs : outputs/<session>/summary.json (updated after every call) and lecture_note.md;
-          console: summary, speaker insights, questions and the stop -> final questions time.
+            running notes to the LLM, which (1) lists likely mis-transcriptions using the glossary,
+            (2) updates the running summary, (3) updates question candidates. finalize() runs one
+            small, fast call right after the lecture -> 3-5 recommended questions.
+          - PostLectureProcessor : background job after the lecture - re-transcribes the full WAV
+            through the Whisper server with a larger beam, corrects it with the LLM (listing every
+            change), and exports the final Markdown note.
+Inputs  : transcript records {"start", "end", "text"}; glossary; config keys OPENAI_MODEL,
+          SUMMARY_INTERVAL_SEC, SERVER_URL, FINAL_BEAM_SIZE, SILENCE_RMS; OPENAI_API_KEY (.env);
+          recording.wav for the post-lecture step.
+Outputs : LLM result {"summary", "speaker_insights", "corrections", "questions"} saved as
+          outputs/<session>/summary.json; transcript_final.json; lecture_note.md.
           Without OPENAI_API_KEY the LLM steps are skipped (transcription-only mode).
 Author  : Kwon Junhyuk (Part C - LLM processing & outputs)
 
-Usage:
+Offline demo (replays a transcript as if it were streaming, then runs the post-lecture step):
   python client/summarizer.py --transcript samples/sample_transcript.json --speed 20
-  (set SUMMARY_INTERVAL_SEC=2 to see periodic updates during the short replay)
 """
 
 import argparse
@@ -28,9 +28,12 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+import soundfile as sf
 
-from common import (PROJECT_ROOT, format_timestamp, load_config, load_glossary, new_session_dir,
-                    openai_available)
+from common import (PROJECT_ROOT, SAMPLE_RATE, format_timestamp, load_audio_file, load_config,
+                    load_glossary, new_session_dir, openai_available)
+# Part B stand-in; replaced by `from stream_client import ...` in the final integration
+from part_b_stub import TranscriptionClient, build_prompt, is_silent, split_on_silence
 
 # ---------------------------------------------------------------------------
 # Prompts
@@ -63,6 +66,14 @@ FINAL_INSTRUCTION = """The lecture has ENDED. This is the final update, and spee
   summary does not cover yet ("" if nothing new). Do not repeat the running summary.
 - "speaker_insights": ONLY new insights from the new lines ([] if none).
 - "questions": exactly 3 to 5 of the best recommended questions for the WHOLE lecture."""
+
+CORRECTION_SYSTEM_PROMPT = """You correct automatic speech recognition errors in a lecture
+transcript. Only fix words that are very likely mis-recognized (homophones, broken technical
+terms - use the glossary). Do NOT add, remove, summarize or rephrase anything. Keep line ids.
+Return JSON only:
+{"lines": [{"id": int, "text": str}], "corrections": [{"original": str, "corrected": str}]}
+Return only the lines you changed in "lines", and list every change in "corrections"."""
+
 
 def records_to_lines(records: list) -> str:
     return "\n".join(f"[{record['start']:.1f}s] {record['text']}" for record in records)
@@ -191,27 +202,115 @@ def format_questions(questions: list) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Markdown note (live transcript + LLM notes)
+# Post-lecture processing: re-transcribe -> correct -> Markdown note
 # ---------------------------------------------------------------------------
-def write_markdown_note(session_dir: Path, records: list, state: dict) -> Path:
-    duration_sec = records[-1]["end"] if records else 0
-    lines = [f"# Lecture note - {datetime.now():%Y-%m-%d %H:%M}", "",
-             f"- Duration: {format_timestamp(duration_sec)}", ""]
-    lines += ["## Summary", "", state.get("summary") or "_(LLM summary not available)_", ""]
-    if state.get("speaker_insights"):
-        lines += ["## Speaker's opinions & practical experience", ""]
-        lines += [f"- {insight}" for insight in state["speaker_insights"]] + [""]
-    if state.get("questions"):
-        lines += ["## Recommended questions", "", format_questions(state["questions"]), ""]
-    if state.get("corrections"):
-        lines += ["## Transcription corrections", "", "| Original | Corrected |", "|---|---|"]
-        lines += [f"| {item.get('original', '')} | {item.get('corrected', '')} |" for item in state["corrections"]]
-        lines.append("")
-    lines += ["## Full transcript", ""]
-    lines += [f"**[{format_timestamp(record['start'])}]** {record['text']}  " for record in records]
-    note_path = Path(session_dir) / "lecture_note.md"
-    note_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return note_path
+class PostLectureProcessor:
+    def __init__(self, config: dict, glossary: list, session_dir: Path, wav_path: Path,
+                 live_state: dict, live_transcript: list):
+        self.config = config
+        self.glossary = glossary
+        self.session_dir = Path(session_dir)
+        self.wav_path = Path(wav_path)
+        self.live_state = live_state
+        self.live_transcript = live_transcript
+        self.status = "waiting"
+        self.note_path = None
+
+    def run(self) -> Path:
+        self.status = "re-transcribing full recording"
+        records = self.retranscribe()
+        if not records:                      # server unavailable -> fall back to live captions
+            records = self.live_transcript
+        corrections = []
+        if openai_available() and records:
+            self.status = "correcting transcript with LLM"
+            records, corrections = self.correct(records)
+        self.status = "writing Markdown note"
+        self.note_path = self.write_markdown(records, corrections)
+        self.status = "done"
+        return self.note_path
+
+    def retranscribe(self) -> list:
+        """Whole-file pass with beam search and ~30 s silence-cut pieces."""
+        client = TranscriptionClient(self.config["SERVER_URL"], self.config["LANGUAGE"])
+        audio = load_audio_file(str(self.wav_path))
+        records, previous_text = [], ""
+        try:
+            for start_sample, piece in split_on_silence(audio, 30, 5, self.config["SILENCE_RMS"]):
+                if is_silent(piece, self.config["SILENCE_RMS"]):
+                    continue
+                result = client.transcribe(piece, prompt=build_prompt(previous_text, self.glossary),
+                                           beam_size=self.config["FINAL_BEAM_SIZE"])
+                offset_sec = start_sample / SAMPLE_RATE
+                records.extend({"start": round(offset_sec + seg["start"], 2),
+                                "end": round(offset_sec + seg["end"], 2), "text": seg["text"]}
+                               for seg in result["segments"] if seg["text"].strip())
+                previous_text = result["text"]
+        except Exception as error:
+            print(f"[post] re-transcription failed ({error}); using live transcript instead")
+            return []
+        with open(self.session_dir / "transcript_final.json", "w", encoding="utf-8") as out_file:
+            json.dump(records, out_file, ensure_ascii=False, indent=2)
+        return records
+
+    def correct(self, records: list, block_chars: int = 3000):
+        """LLM correction in blocks of lines; only changed lines come back."""
+        llm = LLMClient(self.config["OPENAI_MODEL"])
+        corrected_records = [dict(record) for record in records]
+        all_corrections = []
+        block_start = 0
+        while block_start < len(records):
+            # gather lines until the block reaches ~block_chars characters
+            block_end, block_length = block_start, 0
+            while block_end < len(records) and block_length < block_chars:
+                block_length += len(records[block_end]["text"])
+                block_end += 1
+            numbered_lines = "\n".join(f"{line_id}: {records[line_id]['text']}"
+                                       for line_id in range(block_start, block_end))
+            user_prompt = (f"CORRECTION_TASK\nGLOSSARY: {', '.join(self.glossary)}\n\n"
+                           f"LINES:\n{numbered_lines}")
+            try:
+                result = llm.ask_json(CORRECTION_SYSTEM_PROMPT, user_prompt)
+                for line in result.get("lines", []):
+                    line_id = int(line.get("id", -1))
+                    if block_start <= line_id < block_end and line.get("text"):
+                        corrected_records[line_id]["text"] = line["text"]
+                all_corrections.extend(result.get("corrections", []))
+            except Exception as error:
+                print(f"[post] correction block failed, keeping original text: {error}")
+            block_start = block_end
+        return corrected_records, all_corrections
+
+    def write_markdown(self, records: list, corrections: list) -> Path:
+        duration_sec = sf.info(str(self.wav_path)).duration
+        lines = [f"# Lecture note - {datetime.now():%Y-%m-%d %H:%M}", "",
+                 f"- Recording: `{self.wav_path.name}`",
+                 f"- Duration: {format_timestamp(duration_sec)}", ""]
+
+        lines += ["## Summary", "", self.live_state.get("summary") or "_(LLM summary not available)_", ""]
+        if self.live_state.get("speaker_insights"):
+            lines += ["## Speaker's opinions & practical experience", ""]
+            lines += [f"- {insight}" for insight in self.live_state["speaker_insights"]] + [""]
+        if self.live_state.get("questions"):
+            lines += ["## Recommended questions", "", format_questions(self.live_state["questions"]), ""]
+
+        all_corrections = self.live_state.get("corrections", []) + corrections
+        if all_corrections:
+            lines += ["## Transcription corrections", "", "| Original | Corrected |", "|---|---|"]
+            seen_pairs = set()
+            for item in all_corrections:
+                pair = (item.get("original", ""), item.get("corrected", ""))
+                if pair not in seen_pairs:
+                    seen_pairs.add(pair)
+                    lines.append(f"| {pair[0]} | {pair[1]} |")
+            lines.append("")
+
+        lines += ["## Full transcript", ""]
+        lines += [f"**[{format_timestamp(record['start'])}]** {record['text']}  " for record in records]
+
+        note_path = self.session_dir / "lecture_note.md"
+        note_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return note_path
 
 
 # ---------------------------------------------------------------------------
@@ -230,7 +329,10 @@ def replay_transcript(records: list, live_records: list, speed: float) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Replay a transcript through the LLM stage")
     parser.add_argument("--transcript", default=str(PROJECT_ROOT / "samples" / "sample_transcript.json"))
+    parser.add_argument("--wav", default=str(PROJECT_ROOT / "samples" / "sample_lecture.wav"),
+                        help="recording used for the post-lecture re-transcription")
     parser.add_argument("--speed", type=float, default=20.0, help="replay speed (0 = instant)")
+    parser.add_argument("--no-post", action="store_true", help="skip re-transcription and note")
     args = parser.parse_args()
 
     # ---- set up the summarizer on a growing transcript ----
@@ -257,8 +359,11 @@ def main() -> None:
           + "\n".join(f"- {item}" for item in final_state["speaker_insights"]))
     print("=== RECOMMENDED QUESTIONS ===\n" + format_questions(final_state["questions"]))
 
-    # ---- export the note ----
-    print(f"\n[summary] note: {write_markdown_note(session_dir, live_records, final_state)}")
+    # ---- post-lecture: re-transcribe the WAV, correct, write the note ----
+    if not args.no_post:
+        processor = PostLectureProcessor(config, glossary, session_dir, Path(args.wav),
+                                         final_state, list(live_records))
+        print(f"\n[post] final note: {processor.run()}")
 
 
 if __name__ == "__main__":
