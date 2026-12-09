@@ -32,8 +32,7 @@ import soundfile as sf
 
 from common import (PROJECT_ROOT, SAMPLE_RATE, format_timestamp, load_audio_file, load_config,
                     load_glossary, new_session_dir, openai_available)
-# Part B stand-in; replaced by `from stream_client import ...` in the final integration
-from part_b_stub import TranscriptionClient, build_prompt, is_silent, split_on_silence
+from stream_client import TranscriptionClient, build_prompt, is_silent, split_on_silence
 
 # ---------------------------------------------------------------------------
 # Prompts

@@ -9,8 +9,7 @@ Outputs : http://127.0.0.1:7860 showing live captions, running summary and speak
 Author  : Kwon Junhyuk (Part C - LLM processing & outputs)
 
 Audio is captured on this computer with sounddevice (same LectureSession as the CLI); the browser
-page only displays state. Part B's LectureSession is not in this folder: part_b_stub.py replays the
-sample transcript instead. The final integration changes only the import lines.
+page only displays state.
 
 Run:  python client/ui.py      (or, in the final app, python client/app.py --ui)
 """
@@ -21,9 +20,8 @@ import gradio as gr
 
 from common import format_timestamp, load_config, openai_available
 from summarizer import format_questions
-# Part B stand-ins; replaced by `from stream_client import TranscriptionClient` and
-# `from app import LectureSession` in the final integration
-from part_b_stub import LectureSession, TranscriptionClient
+from stream_client import TranscriptionClient
+from app import LectureSession
 
 
 class UIController:
