@@ -9,7 +9,7 @@
 #   conda env create -f environment.yml
 #   conda activate lecture-whisper
 #
-# v3: same packages as v2 (quality & robustness changes are code only).
+# v4 (final): + matplotlib for analysis/whisper_tensor_analysis.py.
 name: lecture-whisper
 channels:
   - conda-forge
@@ -35,3 +35,4 @@ dependencies:
       # cuBLAS/cuDNN, and these pins would conflict with them.
       - nvidia-cublas-cu12==12.9.2.10; sys_platform == "win32"
       - nvidia-cudnn-cu12==9.28.1.4; sys_platform == "win32"
+      - matplotlib==3.11.2              # log-mel image in the analysis script
