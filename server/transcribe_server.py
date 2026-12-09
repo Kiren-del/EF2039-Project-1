@@ -5,14 +5,16 @@ Purpose : run Whisper once on the GPU machine (or locally on CPU) and transcribe
           chunks sent by the client. Reached directly or through an SSH tunnel.
 Inputs  : GET  /health
           POST /transcribe  multipart form: audio (WAV bytes, 16 kHz mono), prompt (str),
-                            optional language (str)
-          config.yaml: WHISPER_MODEL, LANGUAGE (each overridable by an environment variable)
+                            optional beam_size (int, default 1), optional language (str)
+          config.yaml: WHISPER_BACKEND, WHISPER_MODEL, LANGUAGE (each overridable by an environment variable)
 Outputs : /health     -> {"status", "backend", "model", "device"}
           console: one timing line per request (audio length, inference time)
           /transcribe -> {"text": str, "segments": [{"start", "end", "text"}]}
 Author  : Shim Gyuho (Part A - Whisper server & model)
 
-Backend: faster-whisper (CTranslate2 re-implementation of Whisper, same weights).
+Backends (config.yaml WHISPER_BACKEND):
+  - "faster-whisper" : CTranslate2 re-implementation (fast, low memory) - default
+  - "openai-whisper" : the original PyTorch implementation, installed from source
 
 Run:
   python server/transcribe_server.py            (reads ../config.yaml, port 8000)
@@ -87,8 +89,8 @@ def is_hallucination(text: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Whisper model wrapper: transcribe(audio, prompt, language) returns a list of
-# {"start", "end", "text"} dicts.
+# Backend wrappers: both expose transcribe(audio, prompt, language, beam_size)
+# and return a list of {"start", "end", "text"} dicts.
 # ---------------------------------------------------------------------------
 class FasterWhisperBackend:
     def __init__(self, model_name: str):
@@ -103,17 +105,51 @@ class FasterWhisperBackend:
         print(f"[server] loading faster-whisper '{model_name}' on {self.device} ({compute_type})")
         self.model = WhisperModel(model_name, device=self.device, compute_type=compute_type)
 
-    def transcribe(self, audio: np.ndarray, prompt: str, language: str) -> list:
+    def transcribe(self, audio: np.ndarray, prompt: str, language: str, beam_size: int) -> list:
         segments, _info = self.model.transcribe(
             audio,
             language=language,
-            initial_prompt=prompt or None,   # glossary + previous text, sent by the client
-            beam_size=1,                     # greedy decoding: fastest for live chunks
+            initial_prompt=prompt or None,
+            beam_size=beam_size,
             vad_filter=True,                    # Silero VAD: skip non-speech regions
             condition_on_previous_text=False,   # reduces repetition loops on long audio
         )
         return [{"start": seg.start, "end": seg.end, "text": seg.text.strip()}
                 for seg in segments if seg.no_speech_prob < 0.8]
+
+
+class OpenAIWhisperBackend:
+    def __init__(self, model_name: str):
+        import torch
+        import whisper
+
+        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        print(f"[server] loading openai-whisper '{model_name}' on {self.device}")
+        self.model = whisper.load_model(model_name, device=self.device)
+
+    def transcribe(self, audio: np.ndarray, prompt: str, language: str, beam_size: int) -> list:
+        result = self.model.transcribe(
+            audio,
+            language=language,
+            initial_prompt=prompt or None,
+            beam_size=beam_size,
+            fp16=(self.device == "cuda"),
+            condition_on_previous_text=False,
+        )
+        return [{"start": seg["start"], "end": seg["end"], "text": seg["text"].strip()}
+                for seg in result["segments"] if seg.get("no_speech_prob", 0) < 0.8]
+
+
+def create_backend(config: dict):
+    """Pick the Whisper backend named in config.yaml."""
+    backend_name = config.get("WHISPER_BACKEND", "faster-whisper")
+    model_name = config.get("WHISPER_MODEL", "small")
+    if backend_name == "faster-whisper":
+        return FasterWhisperBackend(model_name)
+    if backend_name == "openai-whisper":
+        # openai-whisper has no "large-v3-turbo" alias; it calls it "turbo".
+        return OpenAIWhisperBackend("turbo" if model_name == "large-v3-turbo" else model_name)
+    raise ValueError(f"Unknown WHISPER_BACKEND: {backend_name}")
 
 
 # ---------------------------------------------------------------------------
@@ -129,7 +165,7 @@ def get_backend():
     """Load the model lazily on first use (keeps `import` fast)."""
     global _backend
     if _backend is None:
-        _backend = FasterWhisperBackend(CONFIG.get("WHISPER_MODEL", "small"))
+        _backend = create_backend(CONFIG)
     return _backend
 
 
@@ -143,7 +179,7 @@ def health() -> dict:
     backend = get_backend()
     return {
         "status": "ok",
-        "backend": "faster-whisper",
+        "backend": CONFIG.get("WHISPER_BACKEND", "faster-whisper"),
         "model": CONFIG.get("WHISPER_MODEL", "small"),
         "device": backend.device,
     }
@@ -153,6 +189,7 @@ def health() -> dict:
 async def transcribe(
     audio: UploadFile = File(...),
     prompt: str = Form(""),
+    beam_size: int = Form(1),
     language: str = Form(""),
 ) -> dict:
     # Decode the uploaded WAV bytes into float32 mono 16 kHz.
@@ -165,11 +202,11 @@ async def transcribe(
     if sample_rate != SAMPLE_RATE:
         raise HTTPException(status_code=400, detail=f"Expected {SAMPLE_RATE} Hz, got {sample_rate}")
 
-    # Run Whisper
+    # Run Whisper (live chunks use beam_size=1, post-lecture re-transcription uses 5)
     language_code = language or CONFIG.get("LANGUAGE", "ko")
     inference_start = time.perf_counter()
     with _backend_lock:
-        segments = get_backend().transcribe(waveform, prompt, language_code)
+        segments = get_backend().transcribe(waveform, prompt, language_code, beam_size)
     # Minimal timing output: audio length vs. inference time for every request
     print(f"[server] {len(waveform) / SAMPLE_RATE:.1f}s audio -> "
           f"{time.perf_counter() - inference_start:.2f}s inference")
