@@ -1,5 +1,8 @@
 # Lecture Assistant
 
+<img width="1906" height="640" alt="image" src="https://github.com/user-attachments/assets/ae898713-a4f6-4cee-8b46-8860953be6b7" />
+<img width="1806" height="712" alt="image" src="https://github.com/user-attachments/assets/e2c6ba4f-151d-4ca7-a513-8b3c48c6c0e3" />
+
 EF2039 Introduction to AI Programming, Term Project 01 ("AI Model to User Application").
 Team: Kwon Junhyuk, Shim Gyuho, Jo Yumin.
 
